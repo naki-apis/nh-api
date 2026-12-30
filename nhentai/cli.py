@@ -171,7 +171,49 @@ def _do_download_url(args, api_key, fmt):
             _download_file(client.session, url, path)
             print("Saved: {}".format(path))
 
+def _do_dll(args, api_key):
+    if getattr(args, "default", None):
+        set_default_format(args.default)
+        print("Default format set to: {}".format(args.default))
 
+    if not args.ranges:
+        if getattr(args, "default", None):
+            return
+        print("Error: no ranges provided.", file=sys.stderr)
+        sys.exit(1)
+
+    ids = []
+    for token in args.ranges:
+        for part in str(token).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            m = re.match(r"^(\d+)-(\d+)$", part)
+            if m:
+                start, end = int(m.group(1)), int(m.group(2))
+                if start > end:
+                    start, end = end, start
+                ids.extend(range(start, end + 1))
+            elif re.match(r"^\d+$", part):
+                ids.append(int(part))
+            else:
+                raise ValueError("Invalid range: {}".format(part))
+
+    output_dir = args.output or "."
+    os.makedirs(output_dir, exist_ok=True)
+    formats = _resolve_formats(args)
+
+    if "pdf" in formats and not _check_pillow():
+        if not _prompt_install_pillow():
+            sys.exit(1)
+
+    queue = _DownloadQueue()
+    with NHentaiClient() as client:
+        for gid in ids:
+            try:
+                _download_one(client, gid, output_dir, formats, queue, keepthumb=args.keepthumb)
+            except Exception as e:
+                print("\n[!] Error with {}: {}".format(gid, e), file=sys.stderr)
 def _do_zip(args, api_key):
     _do_download_url(args, api_key, "zip")
 
@@ -659,6 +701,29 @@ def main():
     )
     p_cbz.add_argument("--api", default=None, help="Token to use for this call only")
     p_cbz.set_defaults(func=_do_cbz)
+
+    p_dll = sub.add_parser(
+        "dll",
+        help="Download galleries by ID ranges (no API key required)",
+        description=(
+            "Download galleries using numeric ranges like 100-200 or 1,5,10-20. "
+            "Uses the same format flags as 'dl' (--raw, --pdf, --zip, --cbz, --default)."
+        ),
+    )
+    p_dll.add_argument("ranges", nargs="*", help="Ranges like 100-200 or 1,5,10-20")
+    p_dll.add_argument("-o", "--output", default=None, help="Output directory (default: current directory)")
+    p_dll.add_argument("--raw", action="store_true", help="Save individual images into a folder instead of a CBZ")
+    p_dll.add_argument("--pdf", action="store_true", help="Build a PDF using Pillow (must be installed)")
+    p_dll.add_argument("--zip", action="store_true", help="Save a ZIP archive")
+    p_dll.add_argument("--cbz", action="store_true", help="Save a CBZ archive")
+    p_dll.add_argument(
+        "--default",
+        choices=VALID_FORMATS,
+        default=None,
+        help="Persist this as the default download format.",
+    )
+    p_dll.add_argument("--keepthumb", "-KT", action="store_true", dest="keepthumb", help=argparse.SUPPRESS)
+    p_dll.set_defaults(func=_do_dll)
 
     p_torrent = sub.add_parser(
         "torrent",
