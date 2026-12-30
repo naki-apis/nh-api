@@ -171,49 +171,7 @@ def _do_download_url(args, api_key, fmt):
             _download_file(client.session, url, path)
             print("Saved: {}".format(path))
 
-def _do_dll(args, api_key):
-    if getattr(args, "default", None):
-        set_default_format(args.default)
-        print("Default format set to: {}".format(args.default))
 
-    if not args.ranges:
-        if getattr(args, "default", None):
-            return
-        print("Error: no ranges provided.", file=sys.stderr)
-        sys.exit(1)
-
-    ids = []
-    for token in args.ranges:
-        for part in str(token).split(","):
-            part = part.strip()
-            if not part:
-                continue
-            m = re.match(r"^(\d+)-(\d+)$", part)
-            if m:
-                start, end = int(m.group(1)), int(m.group(2))
-                if start > end:
-                    start, end = end, start
-                ids.extend(range(start, end + 1))
-            elif re.match(r"^\d+$", part):
-                ids.append(int(part))
-            else:
-                raise ValueError("Invalid range: {}".format(part))
-
-    output_dir = args.output or "."
-    os.makedirs(output_dir, exist_ok=True)
-    formats = _resolve_formats(args)
-
-    if "pdf" in formats and not _check_pillow():
-        if not _prompt_install_pillow():
-            sys.exit(1)
-
-    queue = _DownloadQueue()
-    with NHentaiClient() as client:
-        for gid in ids:
-            try:
-                _download_one(client, gid, output_dir, formats, queue, keepthumb=args.keepthumb)
-            except Exception as e:
-                print("\n[!] Error with {}: {}".format(gid, e), file=sys.stderr)
 def _do_zip(args, api_key):
     _do_download_url(args, api_key, "zip")
 
@@ -292,7 +250,16 @@ def _parse_ids(raw):
         if isinstance(token, int):
             ids.append(token)
             continue
-        for part in str(token).split(","):
+        s = str(token).strip()
+        if not s:
+            continue
+        if "(" in s:
+            try:
+                ids.append(int(s))
+            except ValueError:
+                raise ValueError("Invalid ID: {}".format(s))
+            continue
+        for part in s.split(","):
             part = part.strip()
             if not part:
                 continue
@@ -492,7 +459,7 @@ def _save_keepthumb(base, results):
         print("\n[!] -KT: page 001 not downloaded, no thumb saved.", file=sys.stderr)
 
 
-def _download_one(client, gallery_id, output_dir, formats, queue, keepthumb=False):
+def _download_one(client, gallery_id, output_dir, formats, queue, keepthumb=False, page_range=None):
     gallery = client.gallery(gallery_id)
     gid = gallery["id"]
     titles = gallery.get("titles") or {}
@@ -508,6 +475,9 @@ def _download_one(client, gallery_id, output_dir, formats, queue, keepthumb=Fals
                 genre_parts.append(name)
     subject = ", ".join(genre_parts) if genre_parts else None
     pages = gallery["pages"]
+    if page_range is not None:
+        start, end = page_range
+        pages = [pg for pg in pages if start <= pg["number"] <= end]
     image_servers = gallery.get("_image_servers") or ["https://i1.nhentai.net", "https://i2.nhentai.net", "https://i3.nhentai.net", "https://i4.nhentai.net"]
     print("[*] [{}] {} ({} pages)".format(gid, title, len(pages)))
     queue.add(len(pages))
@@ -601,6 +571,78 @@ def _do_download(args, api_key):
                 print("\n[!] Error with {}: {}".format(gid, e), file=sys.stderr)
 
 
+def _parse_specs(tokens):
+    specs = []
+    for token in tokens:
+        s = str(token).strip()
+        if not s:
+            continue
+        if "(" in s:
+            parts = [s]
+        else:
+            parts = [p.strip() for p in s.split(",") if p.strip()]
+        for part in parts:
+            m = re.match(r"^(\d+)\((\d+),(\d+)\)$", part)
+            if m:
+                gid = int(m.group(1))
+                start, end = int(m.group(2)), int(m.group(3))
+                if start > end:
+                    start, end = end, start
+                specs.append((gid, start, end))
+                continue
+            m = re.match(r"^(\d+)\((\d+)\+\)$", part)
+            if m:
+                specs.append((int(m.group(1)), int(m.group(2)), None))
+                continue
+            m = re.match(r"^(\d+)\((\d+)-\)$", part)
+            if m:
+                specs.append((int(m.group(1)), 1, int(m.group(2))))
+                continue
+            m = re.match(r"^(\d+)\((\d+)\)$", part)
+            if m:
+                pg = int(m.group(2))
+                specs.append((int(m.group(1)), pg, pg))
+                continue
+            if re.match(r"^\d+$", part):
+                specs.append((int(part), None, None))
+                continue
+            raise ValueError("Invalid spec: {}".format(part))
+    return specs
+
+
+def _do_dll(args, api_key):
+    if getattr(args, "default", None):
+        set_default_format(args.default)
+        print("Default format set to: {}".format(args.default))
+
+    if not args.specs:
+        if getattr(args, "default", None):
+            return
+        print("Error: no specs provided.", file=sys.stderr)
+        sys.exit(1)
+
+    specs = _parse_specs(args.specs)
+    output_dir = args.output or "."
+    os.makedirs(output_dir, exist_ok=True)
+    formats = _resolve_formats(args)
+
+    if "pdf" in formats and not _check_pillow():
+        if not _prompt_install_pillow():
+            sys.exit(1)
+
+    queue = _DownloadQueue()
+    with NHentaiClient() as client:
+        for gid, start, end in specs:
+            try:
+                _download_one(
+                    client, gid, output_dir, formats, queue,
+                    keepthumb=args.keepthumb,
+                    page_range=(start, end),
+                )
+            except Exception as e:
+                print("\n[!] Error with {}: {}".format(gid, e), file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="nh-api",
@@ -630,6 +672,10 @@ def main():
                "  nh-api dl 12345 --pdf --cbz\n"
                "  nh-api dl 1,2,3 -o ~/Downloads\n"
                "  nh-api dl 1 2 3 -o ~/Downloads\n"
+               "  nh-api dll '706582(59,88)'\n"
+               "  nh-api dll '706582(80+)'\n"
+               "  nh-api dll '706582(80-)'\n"
+               "  nh-api dll '706582(80)'\n"
                "  nh-api zip 1,2,3 -d ~/Downloads\n"
                "  nh-api zip 1,2,3 -d\n"
                "  nh-api cbz 1 2 3 -d ~/Downloads\n"
@@ -702,29 +748,6 @@ def main():
     p_cbz.add_argument("--api", default=None, help="Token to use for this call only")
     p_cbz.set_defaults(func=_do_cbz)
 
-    p_dll = sub.add_parser(
-        "dll",
-        help="Download galleries by ID ranges (no API key required)",
-        description=(
-            "Download galleries using numeric ranges like 100-200 or 1,5,10-20. "
-            "Uses the same format flags as 'dl' (--raw, --pdf, --zip, --cbz, --default)."
-        ),
-    )
-    p_dll.add_argument("ranges", nargs="*", help="Ranges like 100-200 or 1,5,10-20")
-    p_dll.add_argument("-o", "--output", default=None, help="Output directory (default: current directory)")
-    p_dll.add_argument("--raw", action="store_true", help="Save individual images into a folder instead of a CBZ")
-    p_dll.add_argument("--pdf", action="store_true", help="Build a PDF using Pillow (must be installed)")
-    p_dll.add_argument("--zip", action="store_true", help="Save a ZIP archive")
-    p_dll.add_argument("--cbz", action="store_true", help="Save a CBZ archive")
-    p_dll.add_argument(
-        "--default",
-        choices=VALID_FORMATS,
-        default=None,
-        help="Persist this as the default download format.",
-    )
-    p_dll.add_argument("--keepthumb", "-KT", action="store_true", dest="keepthumb", help=argparse.SUPPRESS)
-    p_dll.set_defaults(func=_do_dll)
-
     p_torrent = sub.add_parser(
         "torrent",
         aliases=["t"],
@@ -774,6 +797,31 @@ def main():
     )
     p_dl.add_argument("--keepthumb", "-KT", action="store_true", dest="keepthumb", help=argparse.SUPPRESS)
     p_dl.set_defaults(func=_do_download)
+
+    p_dll = sub.add_parser(
+        "dll",
+        help="Download gallery page ranges (no API key required)",
+        description=(
+            "Download specific page ranges from galleries. "
+            "Specs: GALLERY(START,END) inclusive, GALLERY(START+) from START to end, "
+            "GALLERY(END-) from page 1 to END, GALLERY(PAGE) single page, or just GALLERY. "
+            "Multiple specs can be comma- or space-separated. Uses the same format flags as 'dl'."
+        ),
+    )
+    p_dll.add_argument("specs", nargs="*", help="Specs like 706582(59,88), 706582(80+), 706582(80-), 706582(80), or 706582")
+    p_dll.add_argument("-o", "--output", default=None, help="Output directory (default: current directory)")
+    p_dll.add_argument("--raw", action="store_true", help="Save individual images into a folder instead of a CBZ")
+    p_dll.add_argument("--pdf", action="store_true", help="Build a PDF using Pillow (must be installed)")
+    p_dll.add_argument("--zip", action="store_true", help="Save a ZIP archive")
+    p_dll.add_argument("--cbz", action="store_true", help="Save a CBZ archive")
+    p_dll.add_argument(
+        "--default",
+        choices=VALID_FORMATS,
+        default=None,
+        help="Persist this as the default download format.",
+    )
+    p_dll.add_argument("--keepthumb", "-KT", action="store_true", dest="keepthumb", help=argparse.SUPPRESS)
+    p_dll.set_defaults(func=_do_dll)
 
     p_fav = sub.add_parser(
         "fav",
